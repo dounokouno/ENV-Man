@@ -47,7 +47,7 @@ jobs:
 
       - name: Setup Ruby for update
         if: steps.check_versions.outputs.need_update == 'true'
-        uses: ruby/setup-ruby@145243922b4465b78e04dd66294782c7de45901f # v1
+        uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1
         with:
           ruby-version: ${{ steps.check_versions.outputs.latest_ruby }}
           bundler: ${{ steps.check_versions.outputs.latest_bundler }}
