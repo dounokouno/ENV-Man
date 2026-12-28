@@ -11,7 +11,81 @@ permissions:
   pull-requests: write
 
 jobs:
-  check-and-update:
+  check-versions:
+    runs-on: ubuntu-24.04
+    outputs:
+      current_ruby: ${{ steps.check.outputs.current_ruby }}
+      latest_ruby: ${{ steps.check.outputs.latest_ruby }}
+      current_bundler: ${{ steps.check.outputs.current_bundler }}
+      latest_bundler: ${{ steps.check.outputs.latest_bundler }}
+      need_ruby_update: ${{ steps.check.outputs.need_ruby_update }}
+      need_bundler_update: ${{ steps.check.outputs.need_bundler_update }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check latest Ruby and Bundler versions
+        id: check
+        run: |
+          set -euo pipefail
+
+          CURRENT_RUBY=$(tr -d '[:space:]' < .ruby-version)
+          CURRENT_BUNDLER=$(grep -A 1 "BUNDLED WITH" Gemfile.lock | tail -n 1 | tr -d '[:space:]')
+
+          # Fetch latest stable Ruby version from official ruby-lang.org downloads list
+          LATEST_RUBY=$(curl -fsSL --retry 3 --retry-delay 2 \
+            https://raw.githubusercontent.com/ruby/www.ruby-lang.org/master/_data/downloads.yml \
+            | awk '/^stable:/{flag=1; next} flag && /^[^[:space:]#]/{flag=0} flag && /^[[:space:]]*-[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$/{print $2; exit}')
+
+          # Fetch latest Bundler version from RubyGems API
+          LATEST_BUNDLER=$(curl -fsSL --retry 3 --retry-delay 2 \
+            https://rubygems.org/api/v1/versions/bundler/latest.json \
+            | jq -r '.version // empty')
+
+          VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'
+          if [[ ! "$CURRENT_RUBY" =~ $VERSION_RE ]]; then
+            echo "::error::Invalid current Ruby version: '$CURRENT_RUBY'"
+            exit 1
+          fi
+          if [[ ! "$LATEST_RUBY" =~ $VERSION_RE ]]; then
+            echo "::error::Failed to fetch a valid latest Ruby version (got: '$LATEST_RUBY')"
+            exit 1
+          fi
+          if [[ ! "$CURRENT_BUNDLER" =~ $VERSION_RE ]]; then
+            echo "::error::Invalid current Bundler version: '$CURRENT_BUNDLER'"
+            exit 1
+          fi
+          if [[ ! "$LATEST_BUNDLER" =~ $VERSION_RE ]]; then
+            echo "::error::Failed to fetch a valid latest Bundler version (got: '$LATEST_BUNDLER')"
+            exit 1
+          fi
+
+          NEED_RUBY_UPDATE="false"
+          if [ "$CURRENT_RUBY" != "$LATEST_RUBY" ]; then
+            NEED_RUBY_UPDATE="true"
+          fi
+
+          NEED_BUNDLER_UPDATE="false"
+          if [ "$CURRENT_BUNDLER" != "$LATEST_BUNDLER" ]; then
+            NEED_BUNDLER_UPDATE="true"
+          fi
+
+          {
+            echo "current_ruby=$CURRENT_RUBY"
+            echo "latest_ruby=$LATEST_RUBY"
+            echo "current_bundler=$CURRENT_BUNDLER"
+            echo "latest_bundler=$LATEST_BUNDLER"
+            echo "need_ruby_update=$NEED_RUBY_UPDATE"
+            echo "need_bundler_update=$NEED_BUNDLER_UPDATE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Current: Ruby $CURRENT_RUBY, Bundler $CURRENT_BUNDLER"
+          echo "Latest:  Ruby $LATEST_RUBY, Bundler $LATEST_BUNDLER"
+          echo "Need update: Ruby=$NEED_RUBY_UPDATE, Bundler=$NEED_BUNDLER_UPDATE"
+
+  update-ruby:
+    needs: check-versions
+    if: needs.check-versions.outputs.need_ruby_update == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -19,52 +93,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check latest Ruby and Bundler versions
-        id: check_versions
-        run: |
-          CURRENT_RUBY=$(cat .ruby-version | tr -d '[:space:]')
-          CURRENT_BUNDLER=$(grep -A 1 "BUNDLED WITH" Gemfile.lock | tail -n 1 | tr -d '[:space:]')
-
-          # Fetch latest stable Ruby version from official ruby-lang.org downloads list
-          LATEST_RUBY=$(curl -sSL https://raw.githubusercontent.com/ruby/www.ruby-lang.org/master/_data/downloads.yml | awk '/stable:/{flag=1; next} flag && /^[ ]*- /{print $2; exit}')
-          # Fetch latest Bundler version from RubyGems API
-          LATEST_BUNDLER=$(curl -sSL https://rubygems.org/api/v1/versions/bundler/latest.json | jq -r .version)
-
-          echo "current_ruby=$CURRENT_RUBY" >> "$GITHUB_OUTPUT"
-          echo "latest_ruby=$LATEST_RUBY" >> "$GITHUB_OUTPUT"
-          echo "current_bundler=$CURRENT_BUNDLER" >> "$GITHUB_OUTPUT"
-          echo "latest_bundler=$LATEST_BUNDLER" >> "$GITHUB_OUTPUT"
-
-          NEED_UPDATE="false"
-          if [ "$CURRENT_RUBY" != "$LATEST_RUBY" ] || [ "$CURRENT_BUNDLER" != "$LATEST_BUNDLER" ]; then
-            NEED_UPDATE="true"
-          fi
-          echo "need_update=$NEED_UPDATE" >> "$GITHUB_OUTPUT"
-
-          echo "Current: Ruby $CURRENT_RUBY, Bundler $CURRENT_BUNDLER"
-          echo "Latest:  Ruby $LATEST_RUBY, Bundler $LATEST_BUNDLER"
-          echo "Need update: $NEED_UPDATE"
-
       - name: Setup Ruby for update
-        if: steps.check_versions.outputs.need_update == 'true'
         uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
-          ruby-version: ${{ steps.check_versions.outputs.latest_ruby }}
-          bundler: ${{ steps.check_versions.outputs.latest_bundler }}
+          ruby-version: ${{ needs.check-versions.outputs.latest_ruby }}
+          bundler: ${{ needs.check-versions.outputs.current_bundler }}
 
-      - name: Update versions and lockfile
-        if: steps.check_versions.outputs.need_update == 'true'
+      - name: Update Ruby version and lockfile
+        env:
+          LATEST_RUBY: ${{ needs.check-versions.outputs.latest_ruby }}
         run: |
-          LATEST_RUBY="${{ steps.check_versions.outputs.latest_ruby }}"
+          set -euo pipefail
+          if [[ ! "$LATEST_RUBY" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Refusing to write invalid Ruby version to .ruby-version: '$LATEST_RUBY'"
+            exit 1
+          fi
           echo "$LATEST_RUBY" > .ruby-version
           bundle lock --add-checksums
 
-      - name: Create or update Pull Request
-        if: steps.check_versions.outputs.need_update == 'true'
+      - name: Create or update Ruby Pull Request
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUBY: ${{ needs.check-versions.outputs.current_ruby }}
+          LATEST_RUBY: ${{ needs.check-versions.outputs.latest_ruby }}
         run: |
-          BRANCH="automation/update-ruby-bundler"
+          set -euo pipefail
+          BRANCH="automation/update-ruby"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -76,24 +130,82 @@ jobs:
             exit 0
           fi
 
-          LATEST_RUBY="${{ steps.check_versions.outputs.latest_ruby }}"
-          LATEST_BUNDLER="${{ steps.check_versions.outputs.latest_bundler }}"
-          CURRENT_RUBY="${{ steps.check_versions.outputs.current_ruby }}"
-          CURRENT_BUNDLER="${{ steps.check_versions.outputs.current_bundler }}"
-
-          COMMIT_MSG="⬆️ Bump Ruby to ${LATEST_RUBY} and Bundler to ${LATEST_BUNDLER}"
+          COMMIT_MSG="⬆️ Bump Ruby to ${LATEST_RUBY}"
           git commit -m "$COMMIT_MSG"
           git push -u origin "$BRANCH" --force
 
-          PR_TITLE="⬆️ Update Ruby to ${LATEST_RUBY} and Bundler to ${LATEST_BUNDLER}"
+          PR_TITLE="⬆️ Update Ruby to ${LATEST_RUBY}"
           PR_BODY=$(cat <<EOF
           ## Summary
           - **Ruby**: \`${CURRENT_RUBY}\` -> \`${LATEST_RUBY}\`
+          - Automatically update checksum pinning with \`bundle lock --add-checksums\`
+
+          ## Automation
+          This PR was automatically created by the \`update-ruby-bundler\` GitHub Actions workflow.
+          EOF
+          )
+
+          # Update existing PR if found, otherwise create a new PR
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$PR_TITLE" --body "$PR_BODY"
+            echo "Updated existing PR #$EXISTING_PR"
+          else
+            gh pr create --title "$PR_TITLE" --body "$PR_BODY" --head "$BRANCH" --base master
+          fi
+
+  update-bundler:
+    needs: check-versions
+    if: needs.check-versions.outputs.need_bundler_update == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Ruby for Bundler update
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: ${{ needs.check-versions.outputs.current_ruby }}
+          bundler: ${{ needs.check-versions.outputs.latest_bundler }}
+
+      - name: Update Bundler lockfile
+        run: |
+          set -euo pipefail
+          bundle lock --add-checksums
+
+      - name: Create or update Bundler Pull Request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_BUNDLER: ${{ needs.check-versions.outputs.current_bundler }}
+          LATEST_BUNDLER: ${{ needs.check-versions.outputs.latest_bundler }}
+        run: |
+          set -euo pipefail
+          BRANCH="automation/update-bundler"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add Gemfile.lock
+
+          if git diff --staged --quiet; then
+            echo "No changes detected."
+            exit 0
+          fi
+
+          COMMIT_MSG="⬆️ Bump Bundler to ${LATEST_BUNDLER}"
+          git commit -m "$COMMIT_MSG"
+          git push -u origin "$BRANCH" --force
+
+          PR_TITLE="⬆️ Update Bundler to ${LATEST_BUNDLER}"
+          PR_BODY=$(cat <<EOF
+          ## Summary
           - **Bundler**: \`${CURRENT_BUNDLER}\` -> \`${LATEST_BUNDLER}\`
           - Automatically update checksum pinning with \`bundle lock --add-checksums\`
 
           ## Automation
-          This PR was automatically created by the \`auto-update-ruby-bundler\` GitHub Actions workflow.
+          This PR was automatically created by the \`update-ruby-bundler\` GitHub Actions workflow.
           EOF
           )
 
